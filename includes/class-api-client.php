@@ -114,6 +114,17 @@ final class AiRep24Woo_API_Client
         return $this->request('GET', '/woocommerce/knowledge-gaps');
     }
 
+    public function get_revenue($days = 30)
+    {
+        $safe_days = in_array((int) $days, [7, 30, 90], true) ? (int) $days : 30;
+        return $this->request('GET', '/woocommerce/revenue?days=' . $safe_days);
+    }
+
+    public function sync_revenue_snapshot(array $payload)
+    {
+        return $this->request('POST', '/woocommerce/revenue/snapshot', $payload, 15);
+    }
+
     private function request($method, $path, array $body = null, $timeout = 20)
     {
         $url = rtrim($this->settings['api_base_url'], '/') . $path;

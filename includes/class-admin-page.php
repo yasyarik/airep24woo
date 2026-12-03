@@ -220,6 +220,7 @@ final class AiRep24Woo_Admin_Page
         $tab = sanitize_key($_GET['tab'] ?? 'assistant');
         $tabs = [
             'assistant' => __('Assistant', 'airep24woo'),
+            'revenue' => __('Revenue & ROI', 'airep24woo'),
             'widget' => __('Widget', 'airep24woo'),
             'knowledge' => __('Knowledge', 'airep24woo'),
             'chats' => __('Live Chats', 'airep24woo'),
@@ -264,7 +265,9 @@ final class AiRep24Woo_Admin_Page
                 </div>
             <?php endif; ?>
 
-            <?php if ($tab === 'knowledge') : ?>
+            <?php if ($tab === 'revenue') : ?>
+                <?php self::render_revenue($settings, $client); ?>
+            <?php elseif ($tab === 'knowledge') : ?>
                 <?php self::render_knowledge($settings); ?>
             <?php elseif ($tab === 'chats') : ?>
                 <?php self::render_chats($client); ?>
@@ -530,6 +533,215 @@ final class AiRep24Woo_Admin_Page
             <span><?php echo esc_html($label); ?></span>
             <input type="<?php echo esc_attr($type); ?>" name="<?php echo esc_attr($name); ?>" value="<?php echo esc_attr($value); ?>" />
         </label>
+        <?php
+    }
+
+    private static function render_revenue(array $settings, AiRep24Woo_API_Client $client)
+    {
+        $days = isset($_GET['days']) && in_array((int) $_GET['days'], [7, 30, 90], true) ? (int) $_GET['days'] : 30;
+        $currency = function_exists('get_woocommerce_currency') ? get_woocommerce_currency() : 'USD';
+        $since = gmdate('Y-m-d', time() - ($days * 86400));
+
+        $orders_count = 0;
+        $store_revenue = 0.0;
+        $attributed_orders = [];
+
+        if (function_exists('wc_get_orders')) {
+            $orders = wc_get_orders([
+                'limit' => 250,
+                'status' => ['wc-processing', 'wc-completed', 'wc-on-hold'],
+                'date_created' => '>=' . $since,
+                'orderby' => 'date',
+                'order' => 'DESC',
+            ]);
+            foreach ($orders as $order) {
+                $orders_count++;
+                $total = (float) $order->get_total();
+                $store_revenue += $total;
+                $sid = $order->get_meta('_airep24_session', true);
+                if (!empty($sid)) {
+                    $items = [];
+                    foreach ($order->get_items() as $item) {
+                        $items[] = $item->get_name() . ($item->get_quantity() > 1 ? ' ×' . $item->get_quantity() : '');
+                    }
+                    $attributed_orders[] = [
+                        'id' => (string) $order->get_id(),
+                        'name' => '#' . $order->get_order_number(),
+                        'createdAt' => $order->get_date_created() ? $order->get_date_created()->date('c') : gmdate('c'),
+                        'financialStatus' => strtoupper($order->get_status()),
+                        'amount' => $total,
+                        'currencyCode' => $order->get_currency() ?: $currency,
+                        'itemsSummary' => implode(', ', array_slice($items, 0, 2)) . (count($items) > 2 ? ' +' . (count($items) - 2) : ''),
+                        'sessionId' => (string) $sid,
+                        'source' => 'direct_cart_tag',
+                    ];
+                }
+            }
+        }
+
+        $store_aov = $orders_count > 0 ? round($store_revenue / $orders_count) : 0;
+        $store_snapshot = [
+            'ordersCount' => $orders_count,
+            'estimatedRevenue' => (int) round($store_revenue),
+            'aov' => (int) $store_aov,
+            'abandonedCount' => 0,
+            'abandonedRevenue' => 0,
+            'checkoutCompletionPct' => null,
+        ];
+
+        $remote_report = null;
+        if (AiRep24Woo_Settings::is_connected()) {
+            $client->sync_revenue_snapshot([
+                'days' => $days,
+                'currencyCode' => $currency,
+                'store' => $store_snapshot,
+                'attributedOrders' => $attributed_orders,
+            ]);
+            $res = $client->get_revenue($days);
+            if (!is_wp_error($res) && !empty($res['report'])) {
+                $remote_report = $res['report'];
+            }
+        }
+
+        $ai = $remote_report['ai'] ?? [
+            'totalConversations' => 0,
+            'autonomousConversations' => 0,
+            'autonomyRatePct' => null,
+            'attributedOrdersCount' => count($attributed_orders),
+            'attributedRevenue' => (int) round(array_sum(array_column($attributed_orders, 'amount'))),
+            'attributedAov' => null,
+            'aovLiftPct' => null,
+            'chatConversionPct' => null,
+            'roiMultiple' => null,
+            'singleOrderPayback' => $store_aov > 0 ? round($store_aov / 49, 1) : null,
+            'widgetEvents' => ['productClicks' => 0, 'addToCarts' => 0],
+        ];
+        $plan = $remote_report['plan'] ?? [
+            'label' => ucfirst((string) ($settings['plan'] ?? 'Starter')),
+            'benchmarkPlanPriceUsd' => 49,
+            'remainingReplies' => 0,
+            'monthlyAllowance' => 0,
+        ];
+        $remaining_pct = !empty($plan['monthlyAllowance']) ? (int) min(100, max(0, round(($plan['remainingReplies'] / $plan['monthlyAllowance']) * 100))) : 0;
+        $funnel_max = max(1, (int) $ai['totalConversations'], (int) ($ai['widgetEvents']['productClicks'] ?? 0), (int) ($ai['widgetEvents']['addToCarts'] ?? 0), (int) $ai['attributedOrdersCount']);
+        $funnel_steps = [
+            ['1. Storefront AI chats', (int) $ai['totalConversations'], '#4f46e5', 'Shoppers who started a conversation'],
+            ['2. Product interactions in chat', (int) ($ai['widgetEvents']['productClicks'] ?? 0), '#0284c7', 'Clicks on recommended product cards'],
+            ['3. Added to cart from chat', (int) ($ai['widgetEvents']['addToCarts'] ?? 0), '#d97706', 'Items added via AI assistant'],
+            ['4. Paid orders attributed to AI', (int) $ai['attributedOrdersCount'], '#16a34a', 'Matched via _airep24_session order meta'],
+        ];
+        $fmt = function ($n) use ($currency) {
+            return $currency . ' ' . number_format((float) $n, 0, '.', ',');
+        };
+        ?>
+        <div style="display:grid;gap:18px;margin-top:16px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+                <div>
+                    <h2 style="margin:0;"><?php esc_html_e('Revenue & ROI', 'airep24woo'); ?></h2>
+                    <p class="description" style="margin:4px 0 0;"><?php esc_html_e('Live WooCommerce sales attribution, AI sales funnel, and unit economics (synced with AiRep24 mobile apps).', 'airep24woo'); ?></p>
+                </div>
+                <div style="display:flex;gap:8px;">
+                    <?php foreach ([7, 30, 90] as $d) : ?>
+                        <a class="button <?php echo $days === $d ? 'button-primary' : ''; ?>" href="<?php echo esc_url(admin_url('admin.php?page=airep24woo&tab=revenue&days=' . $d)); ?>">
+                            <?php echo esc_html(sprintf(__('Last %d days', 'airep24woo'), $d)); ?>
+                        </a>
+                    <?php endforeach; ?>
+                </div>
+            </div>
+
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;">
+                <div style="padding:18px 20px;border-radius:14px;background:linear-gradient(135deg,#f0fdf4,#dcfce7);border:1.5px solid #86efac;">
+                    <div style="font-size:12px;color:#166534;font-weight:600;"><?php esc_html_e('AI Attributed Revenue', 'airep24woo'); ?></div>
+                    <div style="font-size:28px;font-weight:800;color:#14532d;margin:6px 0;"><?php echo esc_html($fmt($ai['attributedRevenue'])); ?></div>
+                    <div style="font-size:12px;color:#15803d;">
+                        <?php echo !empty($ai['attributedOrdersCount']) ? esc_html($ai['attributedOrdersCount'] . ' attributed orders') : (!empty($ai['singleOrderPayback']) ? esc_html('1 order = ' . $ai['singleOrderPayback'] . '× payback') : esc_html__('Ready for first tagged order', 'airep24woo')); ?>
+                    </div>
+                </div>
+                <div style="padding:18px 20px;border-radius:14px;background:#fff;border:1px solid #e2e8f0;">
+                    <div style="font-size:12px;color:#64748b;font-weight:600;"><?php esc_html_e('Store AOV', 'airep24woo'); ?></div>
+                    <div style="font-size:28px;font-weight:800;color:#0f172a;margin:6px 0;"><?php echo esc_html($fmt($store_aov)); ?></div>
+                    <div style="font-size:12px;color:#64748b;"><?php echo esc_html(sprintf(__('Across %d orders (%dd)', 'airep24woo'), $orders_count, $days)); ?></div>
+                </div>
+                <div style="padding:18px 20px;border-radius:14px;background:linear-gradient(135deg,#eef2ff,#e0e7ff);border:1px solid #c7d2fe;">
+                    <div style="font-size:12px;color:#3730a3;font-weight:600;"><?php esc_html_e('Storefront AI Chats', 'airep24woo'); ?></div>
+                    <div style="font-size:28px;font-weight:800;color:#1e1b4b;margin:6px 0;"><?php echo esc_html((string) $ai['totalConversations']); ?></div>
+                    <div style="font-size:12px;color:#4338ca;"><?php echo esc_html($ai['autonomyRatePct'] !== null ? ($ai['autonomyRatePct'] . '% autonomous') : __('Waiting for chats', 'airep24woo')); ?></div>
+                </div>
+                <div style="padding:18px 20px;border-radius:14px;background:linear-gradient(135deg,#fffbeb,#fef3c7);border:1px solid #fde68a;">
+                    <div style="font-size:12px;color:#92400e;font-weight:600;"><?php echo esc_html(sprintf(__('Store Revenue (%dd)', 'airep24woo'), $days)); ?></div>
+                    <div style="font-size:28px;font-weight:800;color:#78350f;margin:6px 0;"><?php echo esc_html($fmt($store_revenue)); ?></div>
+                    <div style="font-size:12px;color:#b45309;"><?php echo esc_html($plan['label']); ?></div>
+                </div>
+            </div>
+
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;">
+                <div style="background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:20px;">
+                    <h3 style="margin:0 0 14px;"><?php esc_html_e('AI Sales Funnel', 'airep24woo'); ?></h3>
+                    <div style="display:grid;gap:14px;">
+                        <?php foreach ($funnel_steps as $step) :
+                            $pct = $ai['totalConversations'] > 0 ? round(($step[1] / $ai['totalConversations']) * 100) : 0;
+                            $w = $step[1] > 0 ? max(6, round(($step[1] / $funnel_max) * 100)) : 0;
+                        ?>
+                            <div>
+                                <div style="display:flex;justify-content:space-between;font-size:13px;margin-bottom:4px;">
+                                    <strong><?php echo esc_html($step[0]); ?></strong>
+                                    <span><strong><?php echo esc_html((string) $step[1]); ?></strong> <span style="color:#64748b;"><?php echo esc_html($pct . '%'); ?></span></span>
+                                </div>
+                                <div style="height:10px;border-radius:999px;background:#f1f5f9;overflow:hidden;">
+                                    <div style="width:<?php echo esc_attr($w . '%'); ?>;height:100%;background:<?php echo esc_attr($step[2]); ?>;border-radius:999px;"></div>
+                                </div>
+                                <div style="font-size:12px;color:#64748b;margin-top:3px;"><?php echo esc_html($step[3]); ?></div>
+                            </div>
+                        <?php endforeach; ?>
+                    </div>
+                </div>
+
+                <div style="background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:20px;">
+                    <h3 style="margin:0 0 14px;"><?php esc_html_e('Store Baseline & Unit Economics', 'airep24woo'); ?></h3>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+                        <div style="padding:14px;border-radius:12px;background:#f8fafc;border:1px solid #e2e8f0;">
+                            <div style="font-size:12px;color:#64748b;"><?php esc_html_e('Orders', 'airep24woo'); ?></div>
+                            <div style="font-size:22px;font-weight:800;"><?php echo esc_html((string) $orders_count); ?></div>
+                        </div>
+                        <div style="padding:14px;border-radius:12px;background:#f0fdf4;border:1px solid #bbf7d0;">
+                            <div style="font-size:12px;color:#166534;"><?php esc_html_e('1-Order Payback', 'airep24woo'); ?></div>
+                            <div style="font-size:22px;font-weight:800;color:#14532d;"><?php echo esc_html(!empty($ai['singleOrderPayback']) ? ($ai['singleOrderPayback'] . '×') : '—'); ?></div>
+                        </div>
+                        <div style="grid-column:1 / -1;padding:14px;border-radius:12px;background:#f8fafc;border:1px solid #e2e8f0;">
+                            <div style="display:flex;justify-content:space-between;margin-bottom:6px;font-size:13px;">
+                                <strong><?php esc_html_e('AI replies remaining', 'airep24woo'); ?></strong>
+                                <strong><?php echo esc_html($plan['remainingReplies'] . ' / ' . $plan['monthlyAllowance'] . ' (' . $remaining_pct . '%)'); ?></strong>
+                            </div>
+                            <div style="height:8px;border-radius:999px;background:#e2e8f0;overflow:hidden;">
+                                <div style="width:<?php echo esc_attr($remaining_pct . '%'); ?>;height:100%;background:<?php echo $remaining_pct > 50 ? '#16a34a' : ($remaining_pct > 20 ? '#f59e0b' : '#dc2626'); ?>;"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div style="background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:20px;">
+                <h3 style="margin:0 0 12px;"><?php esc_html_e('Directly Attributed Orders', 'airep24woo'); ?></h3>
+                <?php if (!empty($attributed_orders)) : ?>
+                    <table class="widefat striped">
+                        <thead><tr><th>Order</th><th>Date</th><th>Items</th><th>Status</th><th style="text-align:right;">Total</th></tr></thead>
+                        <tbody>
+                        <?php foreach ($attributed_orders as $ord) : ?>
+                            <tr>
+                                <td><strong><?php echo esc_html($ord['name']); ?></strong></td>
+                                <td><?php echo esc_html(substr($ord['createdAt'], 0, 10)); ?></td>
+                                <td><?php echo esc_html($ord['itemsSummary'] ?: '—'); ?></td>
+                                <td><?php echo esc_html($ord['financialStatus']); ?></td>
+                                <td style="text-align:right;"><strong><?php echo esc_html($fmt($ord['amount'])); ?></strong></td>
+                            </tr>
+                        <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                <?php else : ?>
+                    <p class="description"><?php esc_html_e('No direct-tagged orders yet in this period. Orders linked via _airep24_session will appear here automatically.', 'airep24woo'); ?></p>
+                <?php endif; ?>
+            </div>
+        </div>
         <?php
     }
 
