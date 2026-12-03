@@ -365,7 +365,7 @@ final class AiRep24Woo_Admin_Page
             <h2><?php esc_html_e('Plan & billing', 'airep24woo'); ?></h2>
             <p><?php esc_html_e('Trial and payment are handled by AiRep24 billing, so subscription limits stay consistent across Web, Shopify and WooCommerce.', 'airep24woo'); ?></p>
             <div class="airep24woo-plan-grid">
-                <?php foreach (['starter' => '$19', 'growth' => '$49', 'scale' => '$149'] as $plan => $price) : ?>
+                <?php foreach (['starter' => '$49', 'growth' => '$129', 'scale' => '$249', 'max' => '$499'] as $plan => $price) : ?>
                     <article class="airep24woo-plan">
                         <h3><?php echo esc_html(ucfirst($plan)); ?></h3>
                         <strong><?php echo esc_html($price); ?></strong>
